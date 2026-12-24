@@ -1,436 +1,364 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Bot,
-  Code2,
-  FolderGit2,
-  Menu,
-  Terminal,
-  X,
-} from 'lucide-react';
-import { BotCommandsPanel } from './components/BotCommandsPanel';
-import { DeobfuscatorWorkbench } from './components/DeobfuscatorWorkbench';
-import { LiveBotPanel } from './components/LiveBotPanel';
-import { SamplesBrowser } from './components/SamplesBrowser';
-import type {
-  BotStatusSnapshot,
-  DeobfuscateResult,
-  ObfuscatorHint,
-  SampleFolderName,
-} from './types/deobfuscator';
+import { useEffect, useState } from 'react';
+import { Check, Copy, Download, Play } from 'lucide-react';
+import { BotPreview } from './components/BotPreview';
+import { FileBrowser } from './components/FileBrowser';
+import { LiveBotControl } from './components/LiveBotControl';
+import type { BotManifest } from './types';
+import { formatBytes } from './types';
 
-type NavSection = 'workbench' | 'samples' | 'bot' | 'commands';
+const DEOBFUSCATORS = [
+  { name: 'Prometheus', command: '.promdeobf', mode: 'Auto-detect & button' },
+  { name: 'MoonVeil', command: '.moonveil', mode: 'Auto-detect & button' },
+  { name: 'LuaObfuscator', command: '.luaobf', mode: 'Auto-detect & button' },
+  { name: 'IronBrew2', command: '.ibdeobf', mode: 'Auto-detect & button' },
+  { name: 'MoonSec', command: '.msdeobf', mode: 'Auto-detect & button' },
+  { name: 'Luraph', command: '.deobf', mode: 'Auto-detect & button' },
+];
 
-const INITIAL_BOT_STATUS: BotStatusSnapshot = {
-  status: 'disconnected',
-  hasEnvToken: false,
-  botUser: null,
-  prefix: '.',
-  slashSynced: false,
-  slashCommandCount: 0,
-  pingMs: null,
-  uptimeSeconds: 0,
-  connectedAt: null,
-  guilds: [],
-  commands: [],
-  emotes: {
-    doneIcon: 'https://emotely.bot/media/79c450a2209c26d7911ba0df8f259eb6bdeaa3f281f521b3e95415d1d2764363',
-    loadingIcon: '<a:loading:1583884834269298939>',
-    stepDoneIcon: '<a:done:1583886273309843616>',
-    pendingIcon: 'https://emotely.bot/media/b04a4909dfe12b4d62fe18d4da0845deeff61bb09db81482869e6cb88435751f',
-    menuIcons: {
-      auto: '<a:amestick:1583893981446668434>',
-      WeAreDevs: '<a:clown:1583893987432071500>',
-      Prometheus: '<a:clown:1583893987432071500>',
-      'MoonVeil-1.4.5': '<a:moon:1583893993140523058>',
-      'MoonVeil-2.0.26': '<a:fire_purple:1583893997787811870>',
-      'MoonSec-V2': '<a:bronyahacking:1583894002913247435>',
-      'MoonSec-V3': '<a:gojo_wave:1583894017660166196>',
-      'PSU-4.5': '<a:cute_catdance:1583894013075914902>',
-      'PSU-5.0': '<a:gojo_wave:1583894017660166196>',
-      Luraph: '<:rose:1583894021795745843>',
-      IronBrew2: '<a:cauldron:1583894027982344192>',
-      LuaObfuscator: '<a:kagaminerin_screen:1583894033032290465>',
-    },
-  },
-  logs: [],
-};
+const DUMPERS = [
+  { name: 'Luraph', command: '.lph' },
+  { name: 'IronBrew1', command: '.ib1' },
+  { name: 'wYnFuscate', command: '.wyn' },
+];
 
-const QUICK_SAMPLE_PATHS: Partial<Record<SampleFolderName, string>> = {
-  WeAreDevs: 'Prometheus/WeAreDevs/0003d9e06049f5ed.lua',
-  Weak: 'Prometheus/Weak/a3437f4f1d903603.lua',
-  Medium: 'Prometheus/Medium/005c846f519dedbb.lua',
-  Strong: 'Prometheus/Strong/018839c8301ad17d.lua',
-  unknown: 'Prometheus/unknown/0cb3db9bc3fa57f1.lua',
-  IronBrew2: 'IronBrew2/0052224cca3e5836.lua',
-  ChaoticGood: 'LuaObfuscator/ChaoticGood/009519f1ac1d6c08.lua',
-  ChaoticEvil: 'LuaObfuscator/ChaoticEvil/17893787171525fa.lua',
-  'MoonVeil-1.4.5': 'MoonVeil/v1.4.5/0194972669a322d2.lua',
-  'MoonVeil-2.0.26': 'MoonVeil/2.0.26/e1602123afa08e6a.lua',
-  'MoonSec-V2': 'MoonSec/V2/0165d0a7afe68fd0.lua',
-  'MoonSec-V3': 'MoonSec/V3/000a52d75667a3ad.lua',
-  'PSU-4.5': 'PSU/v4.5A/03c4a7eae0abf041.lua',
-  'PSU-5.0': 'PSU/v5.0A/4b2057eb1d6bc0d4.lua',
-};
-
-const SECTION_META: Record<NavSection, { title: string; breadcrumb: string }> = {
-  workbench: { title: 'Deobfuscator Workbench', breadcrumb: 'Workspace / Deobfuscator' },
-  samples: {
-    title: 'Prometheus, IronBrew2, LuaObfuscator, MoonVeil, MoonSec, PSU & Luraph Samples',
-    breadcrumb: 'Workspace / Samples',
-  },
-  bot: { title: 'Live Discord Bot Connection', breadcrumb: 'Workspace / Live Discord Bot' },
-  commands: { title: 'Connected Bot Commands', breadcrumb: 'Workspace / Bot Commands' },
-};
+const SETUP_STEPS = [
+  { label: 'Install bot dependencies', cmd: 'npm install' },
+  { label: 'Create environment file', cmd: 'cp .env.example .env' },
+  { label: 'Upload bundled animated emojis', cmd: 'npm run upload-emojis' },
+  { label: 'Run local detector smoke check', cmd: 'npm run test:detect' },
+  { label: 'Start the Discord bot', cmd: 'npm start' },
+];
 
 export default function App() {
-  const [section, setSection] = useState<NavSection>('workbench');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [manifest, setManifest] = useState<BotManifest | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
-  const [code, setCode] = useState('');
-  const [selectedObfuscator, setSelectedObfuscator] = useState<ObfuscatorHint>('auto');
-  const [deobfResult, setDeobfResult] = useState<DeobfuscateResult | null>(null);
-  const [deobfLoading, setDeobfLoading] = useState(false);
-  const [sampleLoadingFolder, setSampleLoadingFolder] = useState<string | null>(null);
+  useEffect(() => {
+    fetch('/api/bot-manifest')
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Failed to load bot package manifest.');
+        return res.json() as Promise<BotManifest>;
+      })
+      .then((data) => {
+        setManifest(data);
+        setLoading(false);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Unable to reach server.');
+        setLoading(false);
+      });
+  }, []);
 
-  const [botStatus, setBotStatus] = useState<BotStatusSnapshot>(INITIAL_BOT_STATUS);
-
-  const refreshBotStatus = useCallback(async () => {
+  const handleDownload = async () => {
+    setDownloading(true);
     try {
-      const res = await fetch('/api/bot/status');
-      if (res.ok) {
-        const json = (await res.json()) as BotStatusSnapshot;
-        setBotStatus(json);
-      }
+      const res = await fetch('/api/download-bot.zip');
+      if (!res.ok) throw new Error('Archive download failed.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = manifest?.archiveName || 'shitvirtualize-discord-bot.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     } catch {
-      // Ignore transient network errors
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshBotStatus();
-
-    const eventSource = new EventSource('/api/bot/events');
-    eventSource.onmessage = (event) => {
-      try {
-        const snapshot = JSON.parse(event.data) as BotStatusSnapshot;
-        setBotStatus(snapshot);
-        if (snapshot.emotes) {
-          window.localStorage.setItem('deobfbot_emotes_v1', JSON.stringify(snapshot.emotes));
-        }
-      } catch {
-        // Ignore malformed SSE keepalive/frame
-      }
-    };
-    return () => {
-      eventSource.close();
-    };
-  }, [refreshBotStatus]);
-
-  const runDeobfuscate = useCallback(
-    async (overrideCode?: string, overrideObfuscator?: ObfuscatorHint) => {
-      const targetCode = overrideCode !== undefined ? overrideCode : code;
-      const targetObf = overrideObfuscator ?? selectedObfuscator;
-      if (!targetCode.trim()) return;
-      setDeobfLoading(true);
-      try {
-        const res = await fetch('/api/deobfuscate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: targetCode, obfuscator: targetObf }),
-        });
-        const json = (await res.json()) as DeobfuscateResult;
-        setDeobfResult(json);
-      } catch (err: any) {
-        setDeobfResult({
-          success: false,
-          error: err?.message || 'Request failed',
-          obfuscator: 'Plain Lua',
-          layers: [],
-          durationMs: 0,
-          inputBytes: 0,
-          outputBytes: 0,
-          deobfuscatedCode: '',
-          reconstructedTraceCode: '',
-          constants: [],
-          decryptedRuntimeStrings: [],
-          apiCalls: [],
-          urls: [],
-          securityIndicators: [],
-          stats: {
-            poolCount: 0,
-            readablePoolCount: 0,
-            runtimeDecryptedCount: 0,
-            foldedExpressions: 0,
-            inlinedLookups: 0,
-            sandboxCalls: 0,
-          },
-        });
-      } finally {
-        setDeobfLoading(false);
-      }
-    },
-    [code, selectedObfuscator]
-  );
-
-  const handleSelectObfuscator = useCallback((hint: ObfuscatorHint) => {
-    setSelectedObfuscator(hint);
-  }, []);
-
-  const loadSamplePath = useCallback(async (samplePath: string, folderLabel?: string) => {
-    setSampleLoadingFolder(folderLabel || 'sample');
-    try {
-      const res = await fetch(`/api/samples/raw?path=${encodeURIComponent(samplePath)}`);
-      const json = await res.json();
-      if (res.ok && typeof json.code === 'string') {
-        setCode(json.code);
-        setDeobfResult(null);
-        setSection('workbench');
-      }
+      setError('Could not download ZIP archive. Please retry.');
     } finally {
-      setSampleLoadingFolder(null);
+      setDownloading(false);
     }
-  }, []);
+  };
 
-  const handleLoadQuickSample = useCallback(
-    async (folder: SampleFolderName) => {
-      const staticPath = QUICK_SAMPLE_PATHS[folder];
-      if (staticPath) {
-        await loadSamplePath(staticPath, folder);
-        return;
-      }
-
-      setSampleLoadingFolder(folder);
-      try {
-        const res = await fetch(
-          `/api/samples/list?folder=${encodeURIComponent(folder)}&limit=10`
-        );
-        const json = await res.json();
-        const items = Array.isArray(json.items) ? json.items : [];
-        const chosen =
-          items.find((i: any) => i.size > 0 && i.size < 180_000) || items[0];
-        if (chosen?.path) {
-          if (folder.startsWith('Luraph-')) {
-            setSelectedObfuscator('Luraph');
-          }
-          await loadSamplePath(chosen.path, folder);
-        }
-      } finally {
-        setSampleLoadingFolder(null);
-      }
-    },
-    [loadSamplePath]
-  );
-
-  // Load initial WeAreDevs sample cleanly once on startup
-  useEffect(() => {
-    if (QUICK_SAMPLE_PATHS.WeAreDevs) {
-      loadSamplePath(QUICK_SAMPLE_PATHS.WeAreDevs, 'WeAreDevs').catch(() => {});
+  const copyCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(cmd);
+      window.setTimeout(() => setCopiedCmd(null), 1500);
+    } catch {
+      // Clipboard API unavailable
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const navItems: Array<{ id: NavSection; label: string; icon: React.ReactNode }> = [
-    { id: 'workbench', label: 'Deobfuscator', icon: <Code2 className="w-4 h-4" /> },
-    { id: 'samples', label: 'Sample Corpus', icon: <FolderGit2 className="w-4 h-4" /> },
-    { id: 'bot', label: 'Live Discord Bot', icon: <Bot className="w-4 h-4" /> },
-    { id: 'commands', label: 'Bot Commands', icon: <Terminal className="w-4 h-4" /> },
-  ];
-
-  const isBotConnected = botStatus.status === 'connected';
+  };
 
   return (
-    <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-[252px] md:shrink-0 md:flex-col border-r border-slate-800 bg-[#0E131E]">
-        <div className="h-14 px-5 flex items-center border-b border-slate-800">
-          <span className="font-display text-base font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
-            The Devirtualizer
-          </span>
+    <div className="min-h-screen bg-[#0F1117] text-[#F1F3F5] flex flex-col">
+      <header className="sticky top-0 z-20 bg-[#0F1117]/95 backdrop-blur border-b border-[#1E2230]">
+        <div className="max-w-[1200px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <a
+            href="#live-bot"
+            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            ShitVirtualize
+          </a>
+
+          <nav className="hidden md:flex items-center gap-7 text-sm text-[#9AA3B5]">
+            <a href="#live-bot" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
+              Live Bot
+            </a>
+            <a href="#commands" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
+              Commands
+            </a>
+            <a href="#files" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
+              Files
+            </a>
+            <a href="#setup" className="hover:text-white transition-colors whitespace-nowrap shrink-0">
+              Emojis &amp; Setup
+            </a>
+          </nav>
+
+          <a
+            href="#live-bot"
+            className="px-4 py-2 text-xs font-semibold text-white bg-[#5865F2] hover:bg-[#4752C4] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
+          >
+            <Play className="w-3.5 h-3.5" />
+            Live Bot
+          </a>
         </div>
+      </header>
 
-        <nav className="flex-1 p-3 space-y-1">
-          {navItems.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-blue-600/15 text-blue-400 border border-blue-500/30'
-                    : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50 border border-transparent'
-                }`}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Live Discord Bot Status Summary */}
-        <div className="p-4 border-t border-slate-800 text-xs space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400 font-medium">Discord Gateway</span>
-            <span
-              className={`font-medium ${
-                isBotConnected
-                  ? 'text-emerald-400'
-                  : botStatus.status === 'error'
-                  ? 'text-red-400'
-                  : 'text-slate-400'
-              }`}
+      <main className="flex-1 max-w-[1200px] w-full mx-auto px-6 py-12 flex flex-col gap-14">
+        {/* Live Bot Launcher + Preview */}
+        <section id="live-bot" className="grid grid-cols-1 lg:grid-cols-[1.15fr_0.85fr] gap-10 items-stretch">
+          <div className="flex flex-col justify-center gap-6">
+            <h1
+              className="text-[clamp(2.2rem,4vw,3.2rem)] font-bold tracking-tight leading-[1.1] text-white"
+              style={{ fontFamily: 'var(--font-display)', textWrap: 'balance' }}
             >
-              {isBotConnected ? 'Connected' : botStatus.status === 'connecting' ? 'Connecting' : 'Offline'}
-            </span>
-          </div>
-          {botStatus.botUser ? (
-            <div className="text-slate-300 font-mono truncate">
-              {botStatus.botUser.tag}
-            </div>
-          ) : (
-            <div className="text-slate-500">
-              No bot token connected
-            </div>
-          )}
-          <div className="text-slate-500 font-mono tabular-nums">
-            {botStatus.commands.filter((c) => c.enabled).length} commands active · prefix {botStatus.prefix}
-          </div>
-        </div>
-      </aside>
+              ShitVirtualize Live Discord Bot
+            </h1>
 
-      {/* Mobile Drawer */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 md:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/60"
-            onClick={() => setMobileNavOpen(false)}
-          />
-          <aside className="relative z-50 w-64 bg-[#0E131E] border-r border-slate-800 flex flex-col">
-            <div className="h-14 px-4 flex items-center justify-between border-b border-slate-800">
-              <span className="font-display text-base font-bold text-slate-100">
-                The Devirtualizer
-              </span>
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-200"
+            <p className="text-base text-[#A9B2C3] leading-relaxed max-w-[58ch]">
+              Paste your Discord bot token below and start the live bot directly from this web panel.
+              Prefix is fixed to <code className="font-mono text-white">.</code> with the bundled
+              deobfuscator engine inside <code className="font-mono text-[#D8DEE9]">bot/src/core/deobfuscator.js</code>.
+            </p>
+
+            <LiveBotControl />
+
+            <div className="pt-2 border-t border-[#1E2230] flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#8A94A8] tabular-nums">
+              <span>Prefix: . (fixed)</span>
+              <span aria-hidden="true">·</span>
+              <span>discord.js v14 Components V2</span>
+              <span aria-hidden="true">·</span>
+              <span>{manifest ? `${manifest.fileCount} files` : 'Loading manifest...'}</span>
+              {manifest && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatBytes(manifest.totalBytes)} unpacked</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <BotPreview />
+        </section>
+
+        {/* Supported Names & Exact Errors */}
+        <section id="commands" className="flex flex-col gap-6 pt-6 border-t border-[#1E2230]">
+          <div className="flex flex-col gap-1.5">
+            <h2
+              className="text-2xl font-bold tracking-tight text-white"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Supported obfuscators &amp; errors
+            </h2>
+            <p className="text-sm text-[#9AA3B5] max-w-[65ch]">
+              Buttons, help tabs, and error responses show only obfuscator names without version numbers.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <div className="border border-[#252A38] bg-[#161923] rounded-xl overflow-hidden">
+              <div className="px-5 py-3 border-b border-[#252A38] text-xs font-semibold text-[#C9D1E0]">
+                Deobfuscators
+              </div>
+              <div className="divide-y divide-[#1E2230]">
+                {DEOBFUSCATORS.map((item) => (
+                  <div
+                    key={item.name}
+                    className="px-5 py-3 flex items-center justify-between gap-4 text-sm"
+                  >
+                    <span className="font-medium text-white">{item.name}</span>
+                    <div className="flex items-center gap-3 text-xs">
+                      <span className="font-mono text-[#9AA3B5]">{item.command}</span>
+                      <span className="text-[#6E778B]">{item.mode}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-6">
+              <div className="border border-[#252A38] bg-[#161923] rounded-xl overflow-hidden">
+                <div className="px-5 py-3 border-b border-[#252A38] text-xs font-semibold text-[#C9D1E0]">
+                  Constant dumpers
+                </div>
+                <div className="divide-y divide-[#1E2230]">
+                  {DUMPERS.map((item) => (
+                    <div
+                      key={item.name}
+                      className="px-5 py-3 flex items-center justify-between gap-4 text-sm"
+                    >
+                      <span className="font-medium text-white">{item.name}</span>
+                      <span className="font-mono text-xs text-[#9AA3B5]">{item.command}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="border border-[#252A38] bg-[#161923] rounded-xl p-5 flex flex-col gap-3">
+                <div className="text-xs font-semibold text-[#C9D1E0]">Mismatch error responses</div>
+                <div className="flex flex-col gap-2 text-xs font-mono text-[#D8DEE9]">
+                  <div className="bg-[#0C0E14] border border-[#222736] rounded-md px-3 py-2">
+                    [PROM-102] &lt;Obfuscator Name&gt; was not found.
+                  </div>
+                  <div className="bg-[#0C0E14] border border-[#222736] rounded-md px-3 py-2">
+                    ShitVirtualize does not think this file is &lt;Dumper Name&gt;.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Live File Browser */}
+        <section id="files" className="flex flex-col gap-6 pt-6 border-t border-[#1E2230]">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div className="flex flex-col gap-1.5">
+              <h2
+                className="text-2xl font-bold tracking-tight text-white"
+                style={{ fontFamily: 'var(--font-display)' }}
               >
-                <X className="w-5 h-5" />
-              </button>
+                Bot files in archive
+              </h2>
+              <p className="text-sm text-[#9AA3B5]">
+                Inspect every source file, script, and bundled animated emoji included in{' '}
+                <span className="font-mono text-[#D8DEE9]">shitvirtualize-discord-bot.zip</span>.
+              </p>
             </div>
-            <nav className="p-3 space-y-1">
-              {navItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setSection(item.id);
-                    setMobileNavOpen(false);
-                  }}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-md transition-colors ${
-                    section === item.id
-                      ? 'bg-blue-600/15 text-blue-400'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                </button>
-              ))}
-            </nav>
-          </aside>
-        </div>
-      )}
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar Contract: Breadcrumb on left, 1 primary action on right */}
-        <header className="h-14 px-4 sm:px-6 border-b border-slate-800 bg-[#0E131E] flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
-              className="md:hidden p-1.5 text-slate-400 hover:text-slate-100"
-              aria-label="Open navigation"
+              onClick={handleDownload}
+              disabled={downloading}
+              className="px-4 py-2 text-xs font-semibold text-white bg-[#222738] hover:bg-[#2C3349] border border-[#323A52] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Menu className="w-5 h-5" />
+              <Download className="w-3.5 h-3.5" />
+              Download All Files (.zip)
             </button>
-            <div className="text-sm font-medium text-slate-300 truncate">
-              {SECTION_META[section].breadcrumb}
+          </div>
+
+          <FileBrowser
+            files={manifest?.files || []}
+            loading={loading}
+            error={error}
+          />
+        </section>
+
+        {/* Bundled Emojis & Setup */}
+        <section id="setup" className="grid grid-cols-1 lg:grid-cols-2 gap-8 pt-6 border-t border-[#1E2230]">
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-col gap-1.5">
+              <h2
+                className="text-2xl font-bold tracking-tight text-white"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                Bundled emojis
+              </h2>
+              <p className="text-sm text-[#9AA3B5]">
+                Both animated WebP emojis are packaged under <span className="font-mono text-[#D8DEE9]">assets/emojis/</span> and uploaded by{' '}
+                <span className="font-mono text-[#D8DEE9]">npm run upload-emojis</span>.
+              </p>
+            </div>
+
+            <div className="border border-[#252A38] bg-[#161923] rounded-xl divide-y divide-[#1E2230]">
+              <div className="p-4 flex items-center gap-4">
+                <div className="w-14 h-14 rounded-lg bg-[#0F1117] border border-[#252A38] flex items-center justify-center shrink-0">
+                  <img
+                    src="/assets/aistudio/1530485612354998293_1cb9e52e.webp"
+                    alt="sv_loading animated emoji"
+                    referrerPolicy="no-referrer"
+                    className="w-9 h-9 object-contain"
+                  />
+                </div>
+                <div className="min-w-0 flex flex-col gap-1">
+                  <span className="font-mono text-sm font-medium text-white">sv_loading.webp</span>
+                  <span className="font-mono text-xs text-[#8A94A8] truncate">
+                    &lt;a:sv_loading:1585687441833197661&gt;
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-4 flex items-center gap-4">
+                <div className="w-14 h-14 rounded-lg bg-[#0F1117] border border-[#252A38] flex items-center justify-center shrink-0">
+                  <img
+                    src="/assets/aistudio/1530485613856423988-1_77f0b514.webp"
+                    alt="sv_done animated emoji"
+                    referrerPolicy="no-referrer"
+                    className="w-9 h-9 object-contain"
+                  />
+                </div>
+                <div className="min-w-0 flex flex-col gap-1">
+                  <span className="font-mono text-sm font-medium text-white">sv_done.webp</span>
+                  <span className="font-mono text-xs text-[#8A94A8] truncate">
+                    &lt;a:sv_done:1585687444068630639&gt;
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {section !== 'bot' ? (
-              <button
-                type="button"
-                onClick={() => setSection('bot')}
-                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-col gap-1.5">
+              <h2
+                className="text-2xl font-bold tracking-tight text-white"
+                style={{ fontFamily: 'var(--font-display)' }}
               >
-                {isBotConnected ? 'Manage Live Bot' : 'Connect Discord Bot'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setSection('workbench')}
-                className="px-4 py-2 text-xs font-semibold text-slate-100 bg-[#161E2E] hover:bg-slate-800 border border-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Open Deobfuscator
-              </button>
-            )}
+                Local setup
+              </h2>
+              <p className="text-sm text-[#9AA3B5]">
+                Extract the ZIP, add your token and client ID to <span className="font-mono text-[#D8DEE9]">.env</span>, then run these commands.
+              </p>
+            </div>
+
+            <div className="border border-[#252A38] bg-[#161923] rounded-xl divide-y divide-[#1E2230]">
+              {SETUP_STEPS.map((step, idx) => (
+                <div key={step.cmd} className="px-4 py-3 flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex flex-col gap-0.5">
+                    <span className="text-xs text-[#8A94A8]">
+                      0{idx + 1}. {step.label}
+                    </span>
+                    <code className="font-mono text-xs text-white truncate">{step.cmd}</code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyCommand(step.cmd)}
+                    aria-label={`Copy ${step.cmd}`}
+                    className="p-2 rounded-md text-[#9AA3B5] hover:text-white hover:bg-[#222738] transition-colors shrink-0 cursor-pointer"
+                  >
+                    {copiedCmd === step.cmd ? (
+                      <Check className="w-3.5 h-3.5 text-[#57F287]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
-        </header>
+        </section>
+      </main>
 
-        {/* Viewport */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
-          <div className="mb-5">
-            <h1 className="font-display text-xl font-semibold text-slate-100">
-              {SECTION_META[section].title}
-            </h1>
-          </div>
-
-          {section === 'workbench' && (
-            <DeobfuscatorWorkbench
-              code={code}
-              onCodeChange={setCode}
-              selectedObfuscator={selectedObfuscator}
-              onSelectObfuscator={handleSelectObfuscator}
-              result={deobfResult}
-              loading={deobfLoading}
-              onRunDeobfuscate={runDeobfuscate}
-              onClearResult={() => setDeobfResult(null)}
-              onLoadQuickSample={handleLoadQuickSample}
-              sampleLoadingFolder={sampleLoadingFolder}
-              emotes={botStatus.emotes}
-            />
-          )}
-
-          {section === 'samples' && (
-            <SamplesBrowser
-              onSelectSample={(samplePath) => {
-                loadSamplePath(samplePath).catch(() => {});
-              }}
-            />
-          )}
-
-          {section === 'bot' && (
-            <LiveBotPanel
-              botStatus={botStatus}
-              onRefresh={refreshBotStatus}
-            />
-          )}
-
-          {section === 'commands' && (
-            <BotCommandsPanel
-              botStatus={botStatus}
-              workbenchCode={code}
-              onRefresh={refreshBotStatus}
-            />
-          )}
-        </main>
-      </div>
+      <footer className="border-t border-[#1E2230] py-6">
+        <div className="max-w-[1200px] mx-auto px-6 flex flex-wrap items-center justify-between gap-4 text-xs text-[#6E778B]">
+          <span>ShitVirtualize Live Discord Bot</span>
+          <span>Prefix &quot;.&quot; (fixed) · In-process token handling</span>
+        </div>
+      </footer>
     </div>
   );
 }

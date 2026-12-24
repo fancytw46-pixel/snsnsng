@@ -1,385 +1,410 @@
-import 'dotenv/config';
 import express from 'express';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BotCommandName, ObfuscatorHint } from './src/types/deobfuscator.ts';
-import { deobfuscateLua } from './server/deobfuscator.ts';
-import { discordBotManager } from './server/discordBot.ts';
-import {
-  ALLOWED_FOLDERS,
-  FOLDER_METADATA,
-  fetchSampleSource,
-  listSamplesInFolder,
-  validateSamplePath,
-} from './server/samples.ts';
+import JSZip from 'jszip';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VALID_COMMANDS = new Set<BotCommandName>([
-  'l',
-  'deobf',
-  'detect',
-  'get',
-  'lph',
-  'help',
-  'ban',
-  'unban',
-  'kick',
-  'timeout',
-  'untimeout',
-  'purge',
-  'lock',
-  'unlock',
-  'slowmode',
-  'warn',
-  'warnings',
-  'clearwarns',
-]);
+const ROOT_DIR = path.resolve(__dirname);
+const BOT_DIR = path.resolve(ROOT_DIR, 'bot');
+const BOT_ENTRY = path.resolve(BOT_DIR, 'src', 'index.js');
+const PORT = Number(process.env.PORT || 3000);
+const isProd = process.env.NODE_ENV === 'production';
+
+const BINARY_EXTENSIONS = new Set(['.webp', '.png', '.jpg', '.jpeg', '.gif', '.ico']);
+const FIXED_PREFIX = '.' as const;
+const MAX_LOG_LINES = 100;
+
+interface BotFileEntry {
+  path: string;
+  size: number;
+  binary: boolean;
+  category: string;
+}
+
+interface LogEntry {
+  id: number;
+  timestamp: string;
+  stream: 'stdout' | 'stderr' | 'system';
+  line: string;
+}
+
+type LiveStatus = 'stopped' | 'starting' | 'online' | 'error';
+
+class LiveBotController {
+  private proc: ChildProcess | null = null;
+  private status: LiveStatus = 'stopped';
+  private botTag: string | null = null;
+  private guildCount: number | null = null;
+  private startedAt: number | null = null;
+  private lastError: string | null = null;
+  private activeToken: string | null = null;
+  private logs: LogEntry[] = [];
+  private logId = 0;
+
+  private redact(text: string): string {
+    let out = text;
+    if (this.activeToken && this.activeToken.length >= 12) {
+      out = out.split(this.activeToken).join('[REDACTED_TOKEN]');
+    }
+    return out;
+  }
+
+  private pushLog(stream: LogEntry['stream'], rawLine: string) {
+    const clean = this.redact(rawLine).trimEnd();
+    if (!clean) return;
+    this.logs.push({
+      id: ++this.logId,
+      timestamp: new Date().toISOString(),
+      stream,
+      line: clean.slice(0, 600),
+    });
+    if (this.logs.length > MAX_LOG_LINES) {
+      this.logs.splice(0, this.logs.length - MAX_LOG_LINES);
+    }
+
+    const readyMatch = clean.match(/Logged in as (.+?) \((\d+) guild/i);
+    if (readyMatch) {
+      this.status = 'online';
+      this.botTag = readyMatch[1];
+      this.guildCount = Number(readyMatch[2]);
+      this.lastError = null;
+    }
+
+    if (stream === 'stderr' && /invalid token|disallowed intent|token is missing|error/i.test(clean)) {
+      this.lastError = clean.slice(0, 300);
+    }
+  }
+
+  getSnapshot() {
+    const envToken = (process.env.DISCORD_TOKEN || '').trim();
+    const hasEnvToken = Boolean(envToken && envToken !== 'your_discord_bot_token_here');
+    return {
+      status: this.status,
+      prefix: FIXED_PREFIX,
+      hasEnvToken,
+      botTag: this.botTag,
+      guildCount: this.guildCount,
+      startedAt: this.startedAt ? new Date(this.startedAt).toISOString() : null,
+      uptimeSeconds: this.startedAt && this.status === 'online' ? Math.floor((Date.now() - this.startedAt) / 1000) : 0,
+      lastError: this.lastError,
+      logs: [...this.logs],
+    };
+  }
+
+  clearLogs() {
+    this.logs = [];
+  }
+
+  async stop(): Promise<void> {
+    const child = this.proc;
+    this.proc = null;
+    this.activeToken = null;
+    this.botTag = null;
+    this.guildCount = null;
+    this.startedAt = null;
+    if (child && !child.killed) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+          resolve();
+        }, 2500);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    }
+    this.status = 'stopped';
+    this.pushLog('system', 'Bot stopped.');
+  }
+
+  async start(rawToken?: string, useEnvToken?: boolean): Promise<ReturnType<LiveBotController['getSnapshot']>> {
+    const chosen = useEnvToken ? (process.env.DISCORD_TOKEN || '').trim() : String(rawToken || '').trim();
+    if (!chosen || chosen === 'your_discord_bot_token_here') {
+      throw new Error(
+        useEnvToken
+          ? 'DISCORD_TOKEN environment secret is not configured.'
+          : 'Enter a valid Discord bot token before starting.'
+      );
+    }
+    if (/\s/.test(chosen)) {
+      throw new Error('Discord bot token cannot contain spaces or newlines.');
+    }
+    if (!fs.existsSync(BOT_ENTRY)) {
+      throw new Error('bot/src/index.js was not found.');
+    }
+
+    if (this.proc) {
+      await this.stop();
+    }
+
+    this.activeToken = chosen;
+    this.status = 'starting';
+    this.botTag = null;
+    this.guildCount = null;
+    this.lastError = null;
+    this.startedAt = Date.now();
+    this.pushLog('system', `Starting ShitVirtualize bot with fixed prefix "${FIXED_PREFIX}"...`);
+
+    const child = spawn(process.execPath, [BOT_ENTRY], {
+      cwd: BOT_DIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        DISCORD_TOKEN: chosen,
+        BOT_PREFIX: FIXED_PREFIX,
+        EMOJI_LOADING: process.env.EMOJI_LOADING || '<a:sv_loading:1585687441833197661>',
+        EMOJI_DONE: process.env.EMOJI_DONE || '<a:sv_done:1585687444068630639>',
+        DATA_DIR: path.resolve(BOT_DIR, 'data'),
+      },
+    });
+
+    this.proc = child;
+
+    const handleChunk = (stream: 'stdout' | 'stderr') => {
+      let remainder = '';
+      return (chunk: Buffer) => {
+        const text = remainder + chunk.toString('utf8');
+        const parts = text.split(/\r?\n/);
+        remainder = parts.pop() || '';
+        for (const line of parts) {
+          this.pushLog(stream, line);
+        }
+      };
+    };
+
+    child.stdout?.on('data', handleChunk('stdout'));
+    child.stderr?.on('data', handleChunk('stderr'));
+
+    child.on('error', (err) => {
+      if (this.proc !== child) return;
+      this.status = 'error';
+      this.lastError = err.message;
+      this.pushLog('stderr', `Failed to spawn bot process: ${err.message}`);
+      this.proc = null;
+      this.activeToken = null;
+      this.startedAt = null;
+    });
+
+    child.on('exit', (code, signal) => {
+      if (this.proc !== child) return;
+      this.proc = null;
+      this.activeToken = null;
+      this.botTag = null;
+      this.guildCount = null;
+      this.startedAt = null;
+      if (code === 0 || signal === 'SIGTERM') {
+        this.status = 'stopped';
+        this.pushLog('system', 'Bot process exited.');
+      } else {
+        this.status = 'error';
+        if (!this.lastError) {
+          this.lastError = `Bot exited with code ${code ?? 'unknown'}${signal ? ` (${signal})` : ''}.`;
+        }
+        this.pushLog('stderr', this.lastError);
+      }
+    });
+
+    // Give Discord login a brief moment to catch instant token/intent errors
+    await new Promise((r) => setTimeout(r, 900));
+    return this.getSnapshot();
+  }
+}
+
+const liveBot = new LiveBotController();
+
+const shutdownBot = () => {
+  void liveBot.stop().finally(() => process.exit(0));
+};
+process.once('SIGTERM', shutdownBot);
+process.once('SIGINT', shutdownBot);
+
+function classifyFile(relPath: string): string {
+  if (relPath.startsWith('assets/')) return 'Assets';
+  if (relPath.startsWith('scripts/')) return 'Scripts';
+  if (relPath.startsWith('runners/')) return 'Runners';
+  if (relPath.startsWith('src/core/')) return 'Core Engine';
+  if (relPath.startsWith('src/commands/')) return 'Commands';
+  if (relPath.startsWith('src/ui/')) return 'Discord UI';
+  if (relPath.startsWith('src/config/')) return 'Config';
+  if (relPath.startsWith('src/utils/')) return 'Utilities';
+  if (relPath.startsWith('src/')) return 'Entry';
+  return 'Root';
+}
+
+function listBotFiles(dir: string = BOT_DIR, base: string = BOT_DIR): BotFileEntry[] {
+  if (!fs.existsSync(dir)) return [];
+  const entries: BotFileEntry[] = [];
+  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (item.name === 'node_modules' || item.name === '.DS_Store' || item.name === 'data') continue;
+    const full = path.join(dir, item.name);
+    if (item.isDirectory()) {
+      entries.push(...listBotFiles(full, base));
+    } else if (item.isFile()) {
+      const rel = path.relative(base, full).replace(/\\/g, '/');
+      const stat = fs.statSync(full);
+      const ext = path.extname(item.name).toLowerCase();
+      entries.push({
+        path: rel,
+        size: stat.size,
+        binary: BINARY_EXTENSIONS.has(ext),
+        category: classifyFile(rel),
+      });
+    }
+  }
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  return entries;
+}
+
+function resolveSafeBotPath(relPath: string): string | null {
+  if (!relPath || relPath.includes('\0')) return null;
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const resolved = path.resolve(BOT_DIR, normalized);
+  if (resolved !== BOT_DIR && !resolved.startsWith(`${BOT_DIR}${path.sep}`)) {
+    return null;
+  }
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    return null;
+  }
+  return resolved;
+}
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '64kb' }));
 
-  // --- Deobfuscator API ---
-  app.post('/api/deobfuscate', (req, res) => {
-    const code = typeof req.body?.code === 'string' ? req.body.code : '';
-    const obfuscator =
-      typeof req.body?.obfuscator === 'string'
-        ? (req.body.obfuscator as ObfuscatorHint)
-        : undefined;
-    const result = deobfuscateLua(code, { obfuscatorHint: obfuscator });
-    res.json(result);
-  });
-
-  // --- Prometheus / WeAreDevs GitHub Sample Browser API ---
-  app.get('/api/samples/folders', (_req, res) => {
-    res.json({ folders: FOLDER_METADATA });
-  });
-
-  app.get('/api/samples/list', async (req, res) => {
-    try {
-      const folder = String(req.query.folder || 'WeAreDevs');
-      if (!ALLOWED_FOLDERS.has(folder)) {
-        res.status(400).json({ error: 'Invalid folder name' });
-        return;
-      }
-      const search = String(req.query.q || '').trim().toLowerCase();
-      const limit = Math.min(Math.max(Number(req.query.limit || 60), 1), 250);
-      const offset = Math.max(Number(req.query.offset || 0), 0);
-
-      const { items, cached, rateLimited } = await listSamplesInFolder(folder);
-      const filtered = search
-        ? items.filter((item) => item.name.toLowerCase().includes(search))
-        : items;
-
-      res.json({
-        folder,
-        total: filtered.length,
-        cached,
-        rateLimited: Boolean(rateLimited),
-        items: filtered.slice(offset, offset + limit),
-      });
-    } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'Failed to fetch sample list' });
-    }
-  });
-
-  app.get('/api/samples/raw', async (req, res) => {
-    try {
-      const samplePath = String(req.query.path || '');
-      if (!validateSamplePath(samplePath)) {
-        res.status(400).json({ error: 'Invalid sample path' });
-        return;
-      }
-      const code = await fetchSampleSource(samplePath);
-      res.json({ path: samplePath, code });
-    } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'Failed to fetch sample file' });
-    }
-  });
-
-  app.post('/api/samples/batch-test', async (req, res) => {
-    try {
-      const requestedFolders = Array.isArray(req.body?.folders)
-        ? req.body.folders.filter((f: unknown) => typeof f === 'string' && ALLOWED_FOLDERS.has(f))
-        : [
-            'WeAreDevs',
-            'Weak',
-            'Medium',
-            'Strong',
-            'unknown',
-            'IronBrew2',
-            'ChaoticGood',
-            'ChaoticEvil',
-            'MoonVeil-1.4.5',
-            'MoonVeil-2.0.26',
-            'MoonSec-V2',
-            'MoonSec-V3',
-            'PSU-4.5',
-            'PSU-5.0',
-            'Luraph-v1',
-            'Luraph-v10.2',
-            'Luraph-v12.2',
-            'Luraph-v13.8',
-            'Luraph-v14.4',
-            'Luraph-v14.7',
-          ];
-
-      const results = [];
-      for (const folder of requestedFolders) {
-        const { items } = await listSamplesInFolder(folder);
-        const candidate =
-          items.find((i) => i.size > 600 && i.size < 90_000) || items[0];
-        if (!candidate) continue;
-
-        const code = await fetchSampleSource(candidate.path);
-        const deobf = deobfuscateLua(
-          code,
-          folder.startsWith('Luraph-') ? { obfuscatorHint: 'Luraph' } : undefined
-        );
-        results.push({
-          folder,
-          sample: candidate.name,
-          path: candidate.path,
-          size: candidate.size,
-          success: deobf.success,
-          obfuscator: deobf.obfuscator,
-          layers: deobf.layers,
-          durationMs: deobf.durationMs,
-          stats: deobf.stats,
-          urls: deobf.urls,
-          apiCalls: deobf.apiCalls.slice(0, 6),
-        });
-      }
-
-      res.json({ testedAt: new Date().toISOString(), results });
-    } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'Batch test failed' });
-    }
-  });
-
-  // --- Live Discord Bot API ---
   app.get('/api/bot/status', (_req, res) => {
-    res.json(discordBotManager.getSnapshot());
+    res.json(liveBot.getSnapshot());
   });
 
-  app.post('/api/bot/connect', async (req, res) => {
+  app.post('/api/bot/start', async (req, res) => {
     try {
       const token = typeof req.body?.token === 'string' ? req.body.token : '';
       const useEnvToken = Boolean(req.body?.useEnvToken);
-      const prefix = typeof req.body?.prefix === 'string' ? req.body.prefix : '.';
-      const autoSyncSlash = req.body?.autoSyncSlash !== false;
-
-      const snapshot = await discordBotManager.connect({
-        token,
-        useEnvToken,
-        prefix,
-        autoSyncSlash,
-      });
-      res.json(snapshot);
-    } catch (err: any) {
+      const snap = await liveBot.start(token, useEnvToken);
+      res.json(snap);
+    } catch (err) {
       res.status(400).json({
-        error: err?.message || 'Failed to connect Discord bot',
-        snapshot: discordBotManager.getSnapshot(),
+        error: err instanceof Error ? err.message : 'Failed to start Discord bot.',
       });
     }
   });
 
-  app.post('/api/bot/disconnect', async (_req, res) => {
-    const snapshot = await discordBotManager.disconnect(false);
-    res.json(snapshot);
+  app.post('/api/bot/stop', async (_req, res) => {
+    await liveBot.stop();
+    res.json(liveBot.getSnapshot());
   });
 
-  app.post('/api/bot/config', async (req, res) => {
-    try {
-      const prefix = typeof req.body?.prefix === 'string' ? req.body.prefix : undefined;
-      const resyncSlash = Boolean(req.body?.resyncSlash);
-      let toggleCommand: { name: BotCommandName; enabled: boolean } | undefined;
-
-      if (
-        req.body?.toggleCommand &&
-        VALID_COMMANDS.has(req.body.toggleCommand.name) &&
-        typeof req.body.toggleCommand.enabled === 'boolean'
-      ) {
-        toggleCommand = {
-          name: req.body.toggleCommand.name,
-          enabled: req.body.toggleCommand.enabled,
-        };
-      }
-
-      const emotes =
-        req.body?.emotes && typeof req.body.emotes === 'object'
-          ? req.body.emotes
-          : undefined;
-
-      const snapshot = await discordBotManager.updateConfig({
-        prefix,
-        toggleCommand,
-        resyncSlash,
-        emotes,
-      });
-      res.json(snapshot);
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Failed to update bot config' });
-    }
+  app.post('/api/bot/logs/clear', (_req, res) => {
+    liveBot.clearLogs();
+    res.json(liveBot.getSnapshot());
   });
 
-  app.get('/api/emotes/resolve', async (req, res) => {
-    try {
-      const url = String(req.query.url || '');
-      const { resolveEmotelyMedia } = await import('./server/emotely.ts');
-      const resolved = await resolveEmotelyMedia(url);
-      res.json(resolved);
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Invalid Emotely URL' });
-    }
-  });
-
-  app.get('/api/emotes/image', async (req, res) => {
-    try {
-      const id = String(req.query.id || '').trim().toLowerCase();
-      if (!/^[a-f0-9]{16,128}$/.test(id)) {
-        res.status(400).send('Invalid emote id');
-        return;
-      }
-      const upstream = await fetch(`https://media.emotely.bot/emote/${id}.webp`, {
-        headers: { 'User-Agent': 'TheDevirtualizer/1.0' },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!upstream.ok) {
-        res.status(upstream.status).send('Emote not found');
-        return;
-      }
-      const contentType = upstream.headers.get('content-type') || 'image/webp';
-      if (!contentType.startsWith('image/')) {
-        res.status(415).send('Unsupported content type');
-        return;
-      }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.send(buf);
-    } catch {
-      res.status(502).send('Failed to fetch emote');
-    }
-  });
-
-  app.post('/api/bot/sync-emotes', async (_req, res) => {
-    try {
-      const out = await discordBotManager.syncEmotelyIcons();
-      res.json(out);
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Failed to sync Emotely icons' });
-    }
-  });
-
-  app.post('/api/bot/run-command', async (req, res) => {
-    try {
-      const command = req.body?.command as BotCommandName;
-      if (!VALID_COMMANDS.has(command)) {
-        res.status(400).json({ error: 'Unsupported bot command' });
-        return;
-      }
-      const code = typeof req.body?.code === 'string' ? req.body.code : undefined;
-      const samplePath =
-        typeof req.body?.samplePath === 'string' ? req.body.samplePath : undefined;
-      const category = typeof req.body?.category === 'string' ? req.body.category : undefined;
-      const version = typeof req.body?.version === 'string' ? req.body.version : undefined;
-      const target = typeof req.body?.target === 'string' ? req.body.target : undefined;
-      const deobfuscate =
-        typeof req.body?.deobfuscate === 'boolean' ? req.body.deobfuscate : undefined;
-      const obfuscator =
-        typeof req.body?.obfuscator === 'string'
-          ? (req.body.obfuscator as ObfuscatorHint)
-          : undefined;
-      const sessionId =
-        typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
-      const promptOnly =
-        typeof req.body?.promptOnly === 'boolean' ? req.body.promptOnly : undefined;
-
-      if (samplePath && !validateSamplePath(samplePath)) {
-        res.status(400).json({ error: 'Invalid samplePath' });
-        return;
-      }
-
-      const output = await discordBotManager.runConsoleCommand({
-        command,
-        code,
-        samplePath,
-        category,
-        version,
-        target,
-        deobfuscate,
-        obfuscator,
-        sessionId,
-        promptOnly,
-      });
-      res.json(output);
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Command execution failed' });
-    }
-  });
-
-  app.get('/api/bot/events', (req, res) => {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
-
-    const sendSnapshot = (snapshot: unknown) => {
-      res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
-    };
-
-    sendSnapshot(discordBotManager.getSnapshot());
-
-    const onUpdate = (snapshot: unknown) => sendSnapshot(snapshot);
-    discordBotManager.on('update', onUpdate);
-
-    const heartbeat = setInterval(() => {
-      res.write(': keepalive\n\n');
-    }, 15_000);
-
-    req.on('close', () => {
-      clearInterval(heartbeat);
-      discordBotManager.off('update', onUpdate);
+  app.get('/api/bot-manifest', (_req, res) => {
+    const files = listBotFiles();
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    res.json({
+      archiveName: 'shitvirtualize-discord-bot.zip',
+      rootFolder: 'shitvirtualize-bot',
+      fileCount: files.length,
+      totalBytes,
+      files,
     });
   });
 
-  // --- Vite Dev Middleware / Production Static Serving ---
-  const isProd = process.env.NODE_ENV === 'production';
-  const distDir = path.resolve(__dirname, 'dist');
+  app.get('/api/bot-file', (req, res) => {
+    const rel = String(req.query.path || '');
+    const safePath = resolveSafeBotPath(rel);
+    if (!safePath) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    const ext = path.extname(safePath).toLowerCase();
+    if (BINARY_EXTENSIONS.has(ext)) {
+      res.setHeader('Content-Type', ext === '.webp' ? 'image/webp' : 'application/octet-stream');
+      res.sendFile(safePath);
+      return;
+    }
+    const content = fs.readFileSync(safePath, 'utf8');
+    const stat = fs.statSync(safePath);
+    res.json({
+      path: rel.replace(/\\/g, '/').replace(/^\/+/, ''),
+      size: stat.size,
+      lines: content.split(/\r?\n/).length,
+      content,
+    });
+  });
 
-  if (!isProd || !fs.existsSync(distDir)) {
+  app.get('/api/download-bot.zip', async (_req, res) => {
+    try {
+      const files = listBotFiles();
+      const zip = new JSZip();
+      const root = zip.folder('shitvirtualize-bot');
+      if (!root) {
+        res.status(500).json({ error: 'Could not initialize archive.' });
+        return;
+      }
+
+      for (const file of files) {
+        const full = resolveSafeBotPath(file.path);
+        if (!full) continue;
+        root.file(file.path, fs.readFileSync(full));
+      }
+
+      const buffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="shitvirtualize-discord-bot.zip"');
+      res.setHeader('Content-Length', String(buffer.byteLength));
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to package bot archive.',
+      });
+    }
+  });
+
+  if (isProd) {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
-  const PORT = 3000;
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`DeobfBot Studio running at http://0.0.0.0:${PORT}`);
-    // Auto-connect if DISCORD_BOT_TOKEN is configured in environment
-    if (process.env.DISCORD_BOT_TOKEN && process.env.DISCORD_BOT_TOKEN.trim()) {
-      discordBotManager
-        .connect({ useEnvToken: true, prefix: '.', autoSyncSlash: true })
-        .catch((err) => {
-          console.error('Auto-connect DISCORD_BOT_TOKEN failed:', err?.message);
-        });
-    }
+    console.log(`ShitVirtualize bot launcher running on http://0.0.0.0:${PORT}`);
   });
 }
 
 createServer().catch((err) => {
-  console.error('Fatal server error:', err);
+  console.error('Failed to start server:', err);
   process.exit(1);
 });

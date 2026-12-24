@@ -1,0 +1,24 @@
+{
+  "name": "shitvirtualize-bot",
+  "version": "1.0.0",
+  "description": "ShitVirtualize Discord bot for Lua/Luau deobfuscation, detection, and constant dumping.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "build:engine": "npx esbuild ../engine/botDeobfuscatorEntry.js --bundle --platform=node --format=esm --packages=external --external:../config/constants.js --external:./detector.js --external:./luaBeautifier.js --external:./runnerBridge.js --outfile=src/core/deobfuscator.js",
+    "upload-emojis": "node scripts/upload-emojis.js",
+    "fetch-samples": "node scripts/fetch-samples.js",
+    "test:detect": "node scripts/test-detect.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.21.0",
+    "dotenv": "^16.5.0",
+    "fengari": "^0.1.5",
+    "luaparse": "^0.3.1"
+  }
+}
